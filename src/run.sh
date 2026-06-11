@@ -1,4 +1,5 @@
 #!/bin/ash
+umask 077
 
 #
 # Licensed under the EUPL-1.2 or later.
@@ -19,14 +20,14 @@
 : "${OPENVPN_TLS_CRYPT_FILE:=/etc/openvpn/ta.key}"
 
 : "${PROTON_API_URL:=https://api.protonvpn.ch}"
-: "${PROTON_TIER:=2}" #Proton Tier. 0=Free, 1=Basic, 2=Plus, 3=Visionary
+: "${PROTON_TIER:=0}" #Proton Tier. 0=Free, 1=Basic, 2=Plus, 3=Visionary
 : "${PROTON_SERVER_FILE:=/etc/openvpn/servers.json}"
 
 : "${VPN_KILL_SWITCH:=1}"     #Disconnect on VPN drop
 : "${EXTERNAL_USER:=openvpn}" #User which bypasses VPN via split tunneling
 
 : "${IP_CHECK_URL:=https://ifconfig.co/json}" #URL to query for external IP
-: "${CONNECT_TIMEOUT:=60}"                    #Maximum time in seconds to wait for a new IP until a reconnect is triggered.
+: "${CONNECT_TIMEOUT:=30}"                    #Maximum time in seconds to wait for a new IP until a reconnect is triggered.
 
 : "${HTTP_PROXY:=0}" #Start proxy server
 : "${RESOLVER_CONFIG:=/etc/resolv.conf}"
@@ -63,11 +64,12 @@ setup_split_tunnel() {
 }
 
 download_servers() {
-  log "Fetching ProtonVPN Server List..."
-
-  #Filters by proton tier & enabled status and sort for fastest
-  local filter=".LogicalServers | map(select(.Tier <= $PROTON_TIER and .Status == 1)) | sort_by(.Score)"
-  run_as_external "wget -q -O- $PROTON_API_URL/vpn/logicals | jq \"$filter | $VPN_SERVER_FILTER\"" >"$PROTON_SERVER_FILE"
+  if [[ ! -e "$PROTON_SERVER_FILE" ]]; then
+    log "Fetching ProtonVPN Server List..."
+    #Filters by proton tier & enabled status and sort for fastest
+    local filter=".LogicalServers | map(select(.Tier <= $PROTON_TIER and .Status == 1)) | sort_by(.Score)"
+    jq "$filter | $VPN_SERVER_FILTER" /etc/openvpn/logicals > "$PROTON_SERVER_FILE"
+  fi
 
   if [[ -s "$PROTON_SERVER_FILE" ]]; then
     log "Found $(jq -r "length" "$PROTON_SERVER_FILE") servers."
@@ -155,23 +157,17 @@ wait_for_new_ip() {
   local get_ip_cmd="wget -T 3 -q -O- $IP_CHECK_URL 2>/dev/null"
   local format_ip="IP: \(.ip) \(.country) (\(.asn_org // .asn // .hostname))"
 
-  local old_ip_json="$(run_as_external "$get_ip_cmd")"
-  if [[ ! "$old_ip_json" ]]; then
-    log >&2 "Failed to get old IP, skipping IP check."
-    return 1
-  fi
-
-  log "$(echo "$old_ip_json" | jq -r "\"Old $format_ip\"")"
-  local old_ip=$(echo "$old_ip_json" | jq -r '.ip')
-
   local start=$(date +%s)
   while [[ "$CONNECT_TIMEOUT" -ge $(($(date +%s) - start)) ]]; do
-    local ip_json=$(eval "$get_ip_cmd")
-    local new_ip=$(echo "$ip_json" | jq -r '.ip')
+    local tun_ip=$(ip -4 addr show tun0 2>&- | grep inet | xargs echo -n | cut -d' ' -f2 2>&-)
+    if echo "$tun_ip" | grep -qE "^([0-9]+\.){3}[0-9]+/[0-9]+$"; then
+      local ip_json=$(eval "$get_ip_cmd")
+      local new_ip=$(echo "$ip_json" | jq -r '.ip')
 
-    if [[ "$new_ip" ]] && [[ "$old_ip" != "$new_ip" ]]; then
-      log "$(echo "$ip_json" | jq -r "\"New $format_ip\"")"
-      return 0
+      if [[ "$new_ip" ]]; then
+        log "$(echo "$ip_json" | jq -r "\"New $format_ip\"")"
+        return 0
+      fi
     fi
     sleep 1
   done
